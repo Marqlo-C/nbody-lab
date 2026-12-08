@@ -43,3 +43,6 @@ kbd { font: 400 10.5px/1 var(--mono); border: 1px solid var(--line); border-radi
   .hint { display: none; }
   .simstats { font-size: 10.5px; padding: 8px 10px; }
 }
+
+/* The page body uses .band for its dark palette; undo .band's overflow clip, which would stop the page from scrolling. */
+body.band { overflow: visible; }

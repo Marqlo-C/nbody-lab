@@ -590,6 +590,7 @@
     if (!running) draw();
   }
   canvas.addEventListener("wheel", (e) => {
+    if (!e.ctrlKey && !e.metaKey) return; // plain scroll moves the page; Ctrl/⌘ + scroll or trackpad pinch zooms
     e.preventDefault();
     const [sx, sy] = local(e);
     zoomAt(sx, sy, Math.exp(-e.deltaY * 0.0015));
