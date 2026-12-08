@@ -187,22 +187,34 @@
 
   // ---- DOM ----
   const canvas = document.getElementById("sim");
-  const ctx = canvas.getContext("2d");
+  const overlay = document.getElementById("overlay");
+  const octx = overlay.getContext("2d");
   const statsEl = document.getElementById("stats");
   const $ = (s) => document.querySelector(s);
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const coarse = matchMedia("(pointer: coarse)").matches;
 
   let W = 0, H = 0, dpr = 1;
   let camX = 0, camY = 0, zoom = 1;
   let preset = "galaxy", count = 2000, speed = 1, running = !reduced, showTree = false, trails = true;
-  let E0 = 0, drift = 0, fps = 60, stepMs = 0, needClear = true;
+  let quality = coarse ? "low" : "high";
+  let E0 = 0, drift = 0, fps = 60, stepMs = 0, needClear = true, vRef = 1;
+
+  const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, premultipliedAlpha: false });
+  const ctx = gl ? null : canvas.getContext("2d");
+  const R = gl ? makeGL(gl) : null;
 
   function resize() {
     const r = canvas.getBoundingClientRect();
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cap = quality === "high" ? 2 : 1;
+    dpr = Math.min(window.devicePixelRatio || 1, cap);
     W = r.width; H = r.height;
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const od = Math.min(window.devicePixelRatio || 1, 2);
+    overlay.width = Math.round(W * od); overlay.height = Math.round(H * od);
+    octx.setTransform(od, 0, 0, od, 0, 0);
+    if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (R) R.resize(canvas.width, canvas.height);
     needClear = true;
   }
 
@@ -215,6 +227,11 @@
     let px = 0, py = 0, mt = 0, cx = 0, cy = 0;
     for (let i = 0; i < n; i++) { px += m[i] * vx[i]; py += m[i] * vy[i]; cx += m[i] * x[i]; cy += m[i] * y[i]; mt += m[i]; }
     for (let i = 0; i < n; i++) { vx[i] -= px / mt; vy[i] -= py / mt; x[i] -= cx / mt; y[i] -= cy / mt; }
+    // reference speed (median) for colour-by-speed
+    const sp = [];
+    for (let i = 0; i < n; i++) sp.push(Math.hypot(vx[i], vy[i]));
+    sp.sort((a, b) => a - b);
+    vRef = sp[sp.length >> 1] || 1;
     camX = 0; camY = 0; zoom = Math.min(W, H) / (2.15 * P.extent);
     forces(); E0 = energy(); drift = 0;
     needClear = true;
@@ -225,8 +242,203 @@
 
   const toScreen = (wx, wy) => [(wx - camX) * zoom + W / 2, (wy - camY) * zoom + H / 2];
   const toWorld = (sx, sy) => [(sx - W / 2) / zoom + camX, (sy - H / 2) / zoom + camY];
+  const zoomScale = () => Math.max(0.6, Math.min(1.6, Math.sqrt(zoom)));
 
-  // ---- rendering ----
+  // ---- WebGL2 renderer: HDR additive points -> trail decay -> bloom -> tonemap + starfield ----
+  function makeGL(gl) {
+    const hdr = !!gl.getExtension("EXT_color_buffer_float");
+    gl.getExtension("EXT_float_blend");
+    const IF = hdr ? gl.RGBA16F : gl.RGBA8, TY = hdr ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+
+    const sh = (type, src) => {
+      const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      return s;
+    };
+    const prog = (vs, fs) => {
+      const p = gl.createProgram();
+      gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+      const u = {}, nu = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+      for (let i = 0; i < nu; i++) { const nm = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, ""); u[nm] = gl.getUniformLocation(p, nm); }
+      return { p, u };
+    };
+    const FS_VS = `#version 300 es
+      out vec2 uv;
+      void main(){ vec2 p = vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2)) * 2.0 - 1.0; uv = p*.5+.5; gl_Position = vec4(p,0,1); }`;
+
+    const fade = prog(FS_VS, `#version 300 es
+      precision mediump float; out vec4 o; void main(){ o = vec4(0); }`);
+
+    const pts = prog(`#version 300 es
+      in vec2 aPos; in float aSpeed; in float aSize; in float aCol;
+      uniform vec2 uCam, uView; uniform float uZoom, uDpr, uZs, uVref;
+      uniform vec3 uPal[6];
+      out vec3 vColor; flat out float vHeavy;
+      vec3 ramp(float t){
+        vec3 a = vec3(.16,.32,.95), b = vec3(.52,.72,1.), c = vec3(1.,.96,.88), d = vec3(1.,.66,.28);
+        return t < .4 ? mix(a,b,t/.4) : t < .72 ? mix(b,c,(t-.4)/.32) : mix(c,d,(t-.72)/.28);
+      }
+      void main(){
+        vec2 s = (aPos - uCam) * uZoom;
+        gl_Position = vec4(s / (uView*.5) * vec2(1,-1), 0, 1);
+        vHeavy = step(2.5, aSize);
+        vec3 pal = uPal[int(aCol)];
+        if (vHeavy > .5) {
+          gl_PointSize = aSize * 5.2 * uZs * uDpr;
+          vColor = mix(pal, vec3(1.), .3) * 2.2;
+        } else {
+          gl_PointSize = max(aSize * uZs * 3.6, 2.6) * uDpr;
+          float t = clamp(log2(max(aSpeed,1e-3)/uVref) * .5 + .5, 0., 1.);
+          vColor = mix(ramp(t), pal, .4) * .95;
+        }
+      }`, `#version 300 es
+      precision mediump float;
+      in vec3 vColor; flat in float vHeavy; out vec4 o;
+      void main(){
+        vec2 q = gl_PointCoord*2.-1.; float d2 = dot(q,q);
+        if (d2 > 1.) discard;
+        float a = vHeavy > .5 ? exp(-d2*28.)*2.5 + exp(-d2*7.)*.6 + exp(-d2*2.5)*.12 : exp(-d2*5.);
+        o = vec4(vColor*a, 1.);
+      }`);
+
+    const bright = prog(FS_VS, `#version 300 es
+      precision mediump float; in vec2 uv; uniform sampler2D t; out vec4 o;
+      void main(){ vec3 c = texture(t, uv).rgb; float l = max(c.r, max(c.g, c.b)); o = vec4(c * smoothstep(.55, 1.4, l), 1.); }`);
+
+    const blur = prog(FS_VS, `#version 300 es
+      precision mediump float; in vec2 uv; uniform sampler2D t; uniform vec2 dir; out vec4 o;
+      void main(){
+        vec3 c = texture(t, uv).rgb * .2270;
+        c += (texture(t, uv + dir*1.3846).rgb + texture(t, uv - dir*1.3846).rgb) * .3162;
+        c += (texture(t, uv + dir*3.2308).rgb + texture(t, uv - dir*3.2308).rgb) * .0703;
+        o = vec4(c, 1.);
+      }`);
+
+    const comp = prog(FS_VS, `#version 300 es
+      precision highp float; in vec2 uv;
+      uniform sampler2D scene, b1, b2; uniform float uBloom, uDpr; uniform vec2 uPar;
+      out vec4 o;
+      float h(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float stars(vec2 p, float cell, float dens){
+        vec2 c = floor(p / cell), f = p - c*cell;
+        float r = h(c); if (r > dens) return 0.;
+        vec2 sp = vec2(h(c+3.1), h(c+7.7)) * cell;
+        float d = length(f - sp);
+        return smoothstep(1.4, 0., d) * (.25 + .75*h(c+1.9));
+      }
+      void main(){
+        vec3 c = texture(scene, uv).rgb;
+        c += (texture(b1, uv).rgb * .9 + texture(b2, uv).rgb * 1.3) * uBloom;
+        vec2 px = gl_FragCoord.xy / uDpr;
+        float s = stars(px + uPar*.04, 46., .32) * .22 + stars(px + uPar*.1, 83., .45) * .38;
+        c += vec3(.75,.8,1.) * s;
+        c = vec3(1.) - exp(-c * 1.15);
+        o = vec4(vec3(.071,.067,.059) + c * (1. - .071), 1.);
+      }`);
+
+    const vao = gl.createVertexArray();
+    const empty = gl.createVertexArray();
+    const buf = gl.createBuffer();
+    const data = new Float32Array(MAX * 5);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+    const attr = (name, size, off) => {
+      const loc = gl.getAttribLocation(pts.p, name);
+      gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 20, off);
+    };
+    attr("aPos", 2, 0); attr("aSpeed", 1, 8); attr("aSize", 1, 12); attr("aCol", 1, 16);
+    gl.bindVertexArray(null);
+
+    const pal = new Float32Array(PALETTE.flatMap((h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255)));
+
+    const target = (w, h) => {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, IF, w, h, 0, gl.RGBA, TY, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      return { tex, fb, w, h };
+    };
+    let T = null;
+    const free = () => { if (T) for (const k in T) { gl.deleteTexture(T[k].tex); gl.deleteFramebuffer(T[k].fb); } };
+
+    function resize(w, h) {
+      free();
+      const hw = Math.max(1, w >> 1), hh = Math.max(1, h >> 1), qw = Math.max(1, w >> 2), qh = Math.max(1, h >> 2);
+      T = { scene: target(w, h), h1: target(hw, hh), h2: target(hw, hh), q1: target(qw, qh), q2: target(qw, qh) };
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.scene.fb); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+
+    const pass = (P, dst, tex) => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, dst ? dst.fb : null);
+      gl.viewport(0, 0, dst ? dst.w : canvas.width, dst ? dst.h : canvas.height);
+      gl.useProgram(P.p);
+      if (tex) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(P.u.t, 0); }
+      gl.bindVertexArray(empty);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+
+    function draw() {
+      // 1. trail decay (or clear) on the HDR scene buffer
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.scene.fb);
+      gl.viewport(0, 0, T.scene.w, T.scene.h);
+      if (needClear || !trails) { gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); needClear = false; }
+      else {
+        gl.enable(gl.BLEND); gl.blendFunc(gl.ZERO, gl.CONSTANT_COLOR);
+        const k = 0.86; gl.blendColor(k, k, k, 1);
+        pass(fade, T.scene);
+      }
+      // 2. bodies, additive
+      for (let i = 0, j = 0; i < n; i++, j += 5) {
+        data[j] = x[i]; data[j + 1] = y[i]; data[j + 2] = Math.hypot(vx[i], vy[i]);
+        data[j + 3] = size[i]; data[j + 4] = col[i];
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, n * 5);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, T.scene.fb);
+      gl.viewport(0, 0, T.scene.w, T.scene.h);
+      gl.useProgram(pts.p);
+      gl.uniform2f(pts.u.uCam, camX, camY); gl.uniform2f(pts.u.uView, W, H);
+      gl.uniform1f(pts.u.uZoom, zoom); gl.uniform1f(pts.u.uDpr, dpr); gl.uniform1f(pts.u.uZs, zoomScale());
+      gl.uniform1f(pts.u.uVref, vRef); gl.uniform3fv(pts.u.uPal, pal);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.POINTS, 0, n);
+      gl.disable(gl.BLEND);
+      // 3. bloom: bright pass at half res, blur at half and quarter res
+      const bloom = quality === "high";
+      if (bloom) {
+        pass(bright, T.h1, T.scene.tex);
+        gl.useProgram(blur.p);
+        const bl = (src, dst, dx, dy) => { gl.useProgram(blur.p); gl.uniform2f(blur.u.dir, dx / src.w, dy / src.h); pass(blur, dst, src.tex); };
+        bl(T.h1, T.h2, 1, 0); bl(T.h2, T.h1, 0, 1);
+        pass(blur, T.q1, T.h1.tex); // downsample
+        bl(T.q1, T.q2, 1, 0); bl(T.q2, T.q1, 0, 1);
+        bl(T.q1, T.q2, 2, 0); bl(T.q2, T.q1, 0, 2);
+      }
+      // 4. composite to screen
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.useProgram(comp.p);
+      const bind = (u, unit, tex) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(u, unit); };
+      bind(comp.u.scene, 0, T.scene.tex); bind(comp.u.b1, 1, T.h1.tex); bind(comp.u.b2, 2, T.q1.tex);
+      gl.uniform1f(comp.u.uBloom, bloom ? 1 : 0); gl.uniform1f(comp.u.uDpr, dpr);
+      gl.uniform2f(comp.u.uPar, -camX * zoom, camY * zoom);
+      gl.bindVertexArray(empty);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    return { resize, draw };
+  }
+
+  // ---- 2D canvas fallback (no WebGL2) ----
   const glowCache = {};
   function glow(c) {
     if (glowCache[c]) return glowCache[c];
@@ -236,29 +448,12 @@
     gx.fillStyle = rg; gx.fillRect(0, 0, 64, 64);
     return (glowCache[c] = g);
   }
-
-  function draw() {
+  function draw2D() {
     ctx.globalCompositeOperation = "source-over";
-    if (needClear || !trails || showTree) { ctx.fillStyle = "#12110f"; ctx.fillRect(0, 0, W, H); needClear = false; }
+    if (needClear || !trails) { ctx.fillStyle = "#12110f"; ctx.fillRect(0, 0, W, H); needClear = false; }
     else { ctx.fillStyle = "rgba(18,17,15,0.16)"; ctx.fillRect(0, 0, W, H); }
-
-    if (showTree) {
-      if (mode !== "bh") buildTree();
-      ctx.strokeStyle = "rgba(143,176,230,0.22)"; ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (let i = 0; i < nodes; i++) {
-        if (tchild[i] === -1) continue;
-        const [sx, sy] = toScreen(tcx[i], tcy[i]), h = th[i] * zoom;
-        if (h < 1.5) continue;
-        ctx.moveTo(sx - h, sy); ctx.lineTo(sx + h, sy); ctx.moveTo(sx, sy - h); ctx.lineTo(sx, sy + h);
-      }
-      const [rx, ry] = toScreen(tcx[0], tcy[0]), rh = th[0] * zoom;
-      ctx.rect(rx - rh, ry - rh, 2 * rh, 2 * rh);
-      ctx.stroke();
-    }
-
     ctx.globalCompositeOperation = "lighter";
-    const zs = Math.max(0.6, Math.min(1.6, Math.sqrt(zoom)));
+    const zs = zoomScale();
     for (let c = 0; c < PALETTE.length; c++) {
       ctx.fillStyle = PALETTE[c];
       ctx.globalAlpha = 0.85;
@@ -277,12 +472,35 @@
       ctx.drawImage(glow(PALETTE[col[i]]), sx - s, sy - s, 2 * s, 2 * s);
     }
     ctx.globalCompositeOperation = "source-over";
+  }
 
-    if (drag && drag.moved) {
-      ctx.strokeStyle = "rgba(238,234,225,.7)"; ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
-      ctx.beginPath(); ctx.moveTo(drag.sx, drag.sy); ctx.lineTo(drag.ex, drag.ey); ctx.stroke(); ctx.setLineDash([]);
-      ctx.fillStyle = "#eeeae1"; ctx.beginPath(); ctx.arc(drag.sx, drag.sy, 4, 0, 7); ctx.fill();
+  // ---- overlay: quadtree + launch arrow ----
+  function drawOverlay() {
+    octx.clearRect(0, 0, W, H);
+    if (showTree) {
+      if (mode !== "bh") buildTree();
+      octx.strokeStyle = "rgba(143,176,230,0.22)"; octx.lineWidth = 1;
+      octx.beginPath();
+      for (let i = 0; i < nodes; i++) {
+        if (tchild[i] === -1) continue;
+        const [sx, sy] = toScreen(tcx[i], tcy[i]), h = th[i] * zoom;
+        if (h < 1.5) continue;
+        octx.moveTo(sx - h, sy); octx.lineTo(sx + h, sy); octx.moveTo(sx, sy - h); octx.lineTo(sx, sy + h);
+      }
+      const [rx, ry] = toScreen(tcx[0], tcy[0]), rh = th[0] * zoom;
+      octx.rect(rx - rh, ry - rh, 2 * rh, 2 * rh);
+      octx.stroke();
     }
+    if (drag && drag.moved) {
+      octx.strokeStyle = "rgba(238,234,225,.7)"; octx.lineWidth = 1.5; octx.setLineDash([4, 4]);
+      octx.beginPath(); octx.moveTo(drag.sx, drag.sy); octx.lineTo(drag.ex, drag.ey); octx.stroke(); octx.setLineDash([]);
+      octx.fillStyle = "#eeeae1"; octx.beginPath(); octx.arc(drag.sx, drag.sy, 4, 0, 7); octx.fill();
+    }
+  }
+
+  function draw() {
+    if (R) R.draw(); else draw2D();
+    drawOverlay();
   }
 
   function renderStats() {
@@ -387,12 +605,18 @@
   $("#count").addEventListener("change", (e) => { count = +e.target.value; load(preset); });
   const setMode = (md) => {
     mode = md;
-    document.querySelectorAll(".seg-b").forEach((b) => b.classList.toggle("on", b.dataset.mode === md));
+    document.querySelectorAll(".seg-b[data-mode]").forEach((b) => b.classList.toggle("on", b.dataset.mode === md));
     forces(); E0 = energy(); drift = 0;
   };
-  document.querySelectorAll(".seg-b").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+  document.querySelectorAll(".seg-b[data-mode]").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
   const toggle = (id, v) => { const b = $(id); b.classList.toggle("on", v); b.setAttribute("aria-pressed", v); needClear = true; };
   $("#tree").addEventListener("click", () => toggle("#tree", (showTree = !showTree)));
+  const setQuality = (q) => {
+    quality = q;
+    document.querySelectorAll(".q-b").forEach((b) => b.classList.toggle("on", b.dataset.q === q));
+    resize(); draw();
+  };
+  document.querySelectorAll(".q-b").forEach((b) => b.addEventListener("click", () => setQuality(b.dataset.q)));
   $("#trails").addEventListener("click", () => toggle("#trails", (trails = !trails)));
   window.addEventListener("keydown", (e) => {
     if (e.target.closest && e.target.closest("input, button")) { if (e.key !== "q" && e.key !== "t") return; }
@@ -404,6 +628,8 @@
   new IntersectionObserver((es) => { visible = es[0].isIntersecting; }).observe(canvas);
   new ResizeObserver(() => { const oz = zoom, ow = Math.min(W, H); resize(); if (ow) zoom = oz * Math.min(W, H) / ow; draw(); }).observe(canvas);
 
+  document.querySelectorAll(".q-b").forEach((b) => b.classList.toggle("on", b.dataset.q === quality));
+  if (!R) document.querySelector(".qual").hidden = true;
   resize();
   load(preset);
   setRunning(running);

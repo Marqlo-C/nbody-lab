@@ -22,6 +22,7 @@ input[type=range] { width: 92px; accent-color: var(--accent); }
 
 .lab-stage { position: relative; height: min(max(380px, calc(100svh - 400px)), calc((min(100vw, 1200px) - 48px) * .5625)); background: #12110f; touch-action: none; }
 .lab-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+#overlay { pointer-events: none; }
 .simstats { position: absolute; top: 12px; left: 12px; margin: 0; padding: 10px 12px; font: 400 11.5px/1.6 var(--mono); color: var(--ink-2); background: rgba(18,17,15,.72); border: 1px solid var(--line-faint); border-radius: 8px; backdrop-filter: blur(6px); pointer-events: none; white-space: pre; }
 .simstats .k { color: var(--ink-4); }
 .simstats .good { color: #8fc79f; }

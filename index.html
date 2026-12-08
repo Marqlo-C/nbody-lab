@@ -52,11 +52,16 @@
             <button class="seg-b" data-mode="exact">Exact O(n²)</button>
           </div>
           <button class="ctl toggle" id="tree" aria-pressed="false" title="Show quadtree (Q)">Quadtree</button>
+          <div class="seg qual" role="group" aria-label="Graphics quality">
+            <button class="seg-b q-b" data-q="high">High</button>
+            <button class="seg-b q-b" data-q="low">Low</button>
+          </div>
           <button class="ctl toggle on" id="trails" aria-pressed="true" title="Trails (T)">Trails</button>
         </div>
       </div>
       <div class="lab-stage">
         <canvas id="sim" aria-label="N-body gravity simulation"></canvas>
+        <canvas id="overlay" aria-hidden="true"></canvas>
         <pre class="simstats" id="stats" aria-live="off"></pre>
         <p class="hint">Drag to launch a body · scroll or pinch to zoom · <kbd>Q</kbd> quadtree · <kbd>Space</kbd> pause</p>
       </div>
