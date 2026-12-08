@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>N-Body Lab | Marq Lott</title>
+  <meta name="description" content="A live gravity simulation in the browser: Barnes-Hut vs. exact O(n²), leapfrog integration and real-time energy drift.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Spectral:ital,wght@0,300;0,400;1,400&display=swap" rel="stylesheet">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/site.css">
+  <link rel="stylesheet" href="css/lab.css">
+</head>
+<body class="band lab">
+  <header class="nav-wrap">
+    <nav class="nav container">
+      <a class="wordmark" href="https://marqlott.dev/"><span class="logo" aria-hidden="true">ml</span>Marq Lott</a>
+      <div class="nav-links">
+        <a href="https://marqlott.dev/#projects">Projects</a>
+        <a href="https://marqlott.dev/#timeline">Experience</a>
+      </div>
+      <div class="nav-actions">
+        <a class="nav-link-quiet" href="https://github.com/Marqlo-C" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="https://marqlott.dev/#contact">Get in touch</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container lab-main">
+    <div class="lab-head">
+      <p class="eyebrow accent">Lab · N-Body</p>
+      <h1>Gravity, live.</h1>
+      <p class="lab-lede">Thousands of bodies pulling on each other in real time. Switch to exact mode to watch the frame rate collapse, then switch back.</p>
+    </div>
+
+    <div class="window lab-window">
+      <div class="window-bar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="window-title">nbody.sim</span></div>
+      <div class="lab-toolbar">
+        <div class="chips" role="group" aria-label="Preset">
+          <button class="chip" data-preset="solar">Solar system</button>
+          <button class="chip" data-preset="eight">Figure-eight</button>
+          <button class="chip" data-preset="galaxy">Galaxy collision</button>
+          <button class="chip" data-preset="cloud">Random cloud</button>
+        </div>
+        <div class="controls">
+          <button class="ctl" id="play" aria-label="Pause">❚❚</button>
+          <label class="ctl-range">Speed <input id="speed" type="range" min="0.25" max="4" step="0.25" value="1"><output id="speed-v">1×</output></label>
+          <label class="ctl-range">Bodies <input id="count" type="range" min="100" max="5000" step="100" value="2000"><output id="count-v">2000</output></label>
+          <div class="seg" role="group" aria-label="Force solver">
+            <button class="seg-b on" data-mode="bh">Barnes-Hut</button>
+            <button class="seg-b" data-mode="exact">Exact O(n²)</button>
+          </div>
+          <button class="ctl toggle" id="tree" aria-pressed="false" title="Show quadtree (Q)">Quadtree</button>
+          <button class="ctl toggle on" id="trails" aria-pressed="true" title="Trails (T)">Trails</button>
+        </div>
+      </div>
+      <div class="lab-stage">
+        <canvas id="sim" aria-label="N-body gravity simulation"></canvas>
+        <pre class="simstats" id="stats" aria-live="off"></pre>
+        <p class="hint">Drag to launch a body · scroll or pinch to zoom · <kbd>Q</kbd> quadtree · <kbd>Space</kbd> pause</p>
+      </div>
+    </div>
+
+    <div class="lab-notes">
+      <div>
+        <p class="eyebrow">Barnes-Hut</p>
+        <p>Every frame, space is split into a quadtree. A far-away cluster of bodies gets treated as one big mass at its center, so each force costs O(log n) instead of O(n). Toggle the quadtree to watch the boxes adapt.</p>
+      </div>
+      <div>
+        <p class="eyebrow">Leapfrog</p>
+        <p>Positions and velocities update half a step apart (kick-drift-kick). It’s symplectic, so energy wobbles around the true value instead of creeping away. The drift readout keeps it honest.</p>
+      </div>
+      <div>
+        <p class="eyebrow">Where it started</p>
+        <p>A JS port of ideas from my Python project benchmarking RK4 against Velocity-Verlet on real NASA JPL Horizons data. <a class="lab-link" href="https://marqlott.dev/#projects">See the project →</a></p>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer container">
+    <span>© Marq Lott</span>
+    <a href="https://marqlott.dev/">← Back to portfolio</a>
+  </footer>
+
+  <script src="nbody.js"></script>
+</body>
+</html>
